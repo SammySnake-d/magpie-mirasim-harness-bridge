@@ -99,6 +99,7 @@ export function provider(gw) {
     wireOverride: wire,
     wire: { ...wire, responsesFields: "full", probedAt: "2026-01-01T00:00:00.000Z" },
     validation: null,
+    origin: "magpie",
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   }
@@ -201,7 +202,13 @@ export function withModels(settings, prov, want) {
   else delete providers[PROVIDER_ID]
   const profiles = {}
   for (const [k, p] of Object.entries(have)) if (!ours(p)) profiles[k] = p
-  if (prov) Object.assign(profiles, want)
+  if (prov) for (const [id, profile] of Object.entries(want)) {
+    const prior = have[id]
+    // Request-body rules belong to the user, not the refreshed gateway catalog.
+    profiles[id] = ours(prior) && prior.modelId === profile.modelId
+      ? { ...profile, requestBodyRules: prior.requestBodyRules ?? null }
+      : profile
+  }
   const mine = (provs, profs) =>
     JSON.stringify([provs[PROVIDER_ID] ?? null, Object.entries(profs).filter(([, p]) => ours(p)).sort(([a], [b]) => a.localeCompare(b))])
   if (mine(models.providers || {}, have) === mine(providers, profiles)) return null

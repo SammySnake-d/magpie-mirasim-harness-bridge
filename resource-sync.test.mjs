@@ -171,3 +171,17 @@ test("an MCP gaining unrepresentable tool restrictions is no longer mirrored", a
   const toggles = calls.filter(c => c.atom === "setConnectorEnabled" && c.args.id === "custom-github").map(c => [c.args.agentId, c.args.enabled])
   expect(toggles).toEqual([["dsh", true], ["dsh", false]])
 })
+
+test("gone library skills are skipped without logging or retrying", async () => {
+  const { dir, paths, host, calls, fetchImpl } = fixture()
+  writeFileSync(paths.library, JSON.stringify({
+    mcp: [],
+    skills: [{ name: "missing-skill", agents: ["codex"], gone: "2026-11-24T12:58:22Z" }],
+  }))
+  const logs = []
+  const bridge = new MirasimBridge({ paths, dir, fetchImpl, resourceClient: host, log: x => logs.push(x) })
+  await bridge.sync()
+  expect(calls.filter(c => c.atom === "syncAgentSkills" || c.atom === "toggleSkill")).toEqual([])
+  expect(logs).toEqual([])
+  expect(bridge.resourceRetryAt).toBe(0)
+})

@@ -31,7 +31,7 @@ test("is a named plain plugin with Mirasim's picture: no agent or login provider
 test("the provider is magpie's gateway (its port from magpie's settings), every API declared, the plain key", () => {
   expect(gateway({ port: 3499 })).toEqual({ url: "http://127.0.0.1:3499", v1: "http://127.0.0.1:3499/v1" })
   const p = provider(gw)
-  expect(p).toMatchObject({ id: PROVIDER_ID, kind: "anthropic", name: "magpie", baseURL: "http://127.0.0.1:3425" })
+  expect(p).toMatchObject({ id: PROVIDER_ID, kind: "anthropic", name: "magpie", baseURL: "http://127.0.0.1:3425", origin: "magpie" })
   expect(KEY).toBe("magpie")
   expect(p.credential).toEqual({ source: "command", argv: ["/bin/echo", "magpie"] })
   expect(p.wireOverride).toEqual({
@@ -82,6 +82,28 @@ test("puts the provider and the profiles in beside the user's, every other setti
   expect(next.models.profiles["u-1"]).toEqual(user)
   expect(Object.keys(next.models.profiles).length).toBe(6)
   expect(withModels(next, provider(gw), profilesFor(catalogs))).toBeNull()
+})
+
+test("sync preserves a model's request-body rules without freezing catalog facts", () => {
+  const original = profilesFor(catalogs)
+  const current = withModels(settings(), provider(gw), original)
+  const id = profileId("mira/example-large")
+  const other = profileId("mira/example-small")
+  const rules = [{ action: "remove", path: "$.service_tier" }]
+  current.models.profiles[id] = { ...current.models.profiles[id], requestBodyRules: rules }
+  const refreshed = profilesFor({ ...catalogs, codex: [m("mira/example-large", { context_window: 123456 }), m("mira/example-small")] })
+  const next = withModels(current, provider(gw), refreshed)
+  expect(next.models.profiles[id].requestBodyRules).toEqual(rules)
+  expect(next.models.profiles[id].contextWindow).toBe(123456)
+  expect(next.models.profiles[other].requestBodyRules).toBeNull()
+  expect(next.models.profiles["u-1"]).toEqual(user)
+  expect(withModels(next, provider(gw), refreshed)).toBeNull()
+  const cleared = structuredClone(next)
+  cleared.models.profiles[id].requestBodyRules = null
+  expect(withModels(cleared, provider(gw), refreshed)).toBeNull()
+  const stale = structuredClone(next)
+  stale.models.profiles[id].modelId = "different/model"
+  expect(withModels(stale, provider(gw), refreshed).models.profiles[id].requestBodyRules).toBeNull()
 })
 
 test("a model a harness's catalog drops leaves that harness in Mirasim, and Mirasim altogether when no catalog has it", () => {

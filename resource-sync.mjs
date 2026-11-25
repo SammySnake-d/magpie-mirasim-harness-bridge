@@ -211,7 +211,7 @@ export async function syncResources({ paths, client, tracked: previous = {}, log
     const managed = new Set(frame.skills.filter(s => s.scope === "global" && s.managed).map(s => s.name))
     const selected = new Map(SKILL_SOURCES.map(agent => [agent, []]))
     for (const skill of library.skills || []) {
-      if (!NAME.test(skill?.name || "") || skill.offHere || managed.has(skill.name) || !Array.isArray(skill.agents) || !skill.agents.some(agent => hostAgents.includes(agent))) continue
+      if (!NAME.test(skill?.name || "") || skill.offHere || skill.gone || managed.has(skill.name) || !Array.isArray(skill.agents) || !skill.agents.some(agent => hostAgents.includes(agent))) continue
       const libraryPath = join(paths.librarySkills, skill.name)
       let found = false
       for (const agent of [...SKILL_SOURCES].sort((a, b) => Number(skill.agents.includes(b)) - Number(skill.agents.includes(a)))) {
