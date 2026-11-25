@@ -1,0 +1,24 @@
+README.md
+  h_3696560faa30b8 20
+adapter.mjs
+  h_3696560faa30b8 102,205-211
+adapter.test.mjs
+  h_3696560faa30b8 34,87-108
+package.json
+  h_3696560faa30b8 3
+resource-sync.mjs
+  h_3696560faa30b8 214
+resource-sync.test.mjs
+  h_3696560faa30b8 174-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de0d3dfa2dadaa0650c1e58e50e7b6602f045eb8",
+  "prompts": {},
+  "humans": {
+    "h_3696560faa30b8": {
+      "author": "SammySnake-d <173797004+SammySnake-d@users.noreply.github.com>"
+    }
+  }
+}
