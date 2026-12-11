@@ -3,8 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  HARNESSES, KEY, MirasimBridge, PROVIDER_ID, codexNatives, dshStart, gateway, pluginOn, profileId,
-  profilesFor, provider, withCodexOff, withLedger, withModels,
+  HARNESSES, KEY, MirasimBridge, PROVIDER_ID, codexCatalogPath, codexNatives, dshStart, gateway, mirasimServerPaths,
+  patchCodexBareSlot, pluginOn, profileId, profilesFor, provider, unpatchCodexBareSlot, withCodexOff, withLedger, withModels,
 } from "./adapter.mjs"
 
 const gw = gateway({})
@@ -123,8 +123,31 @@ test("taken out (no provider): the provider and every profile of the plugin go, 
 
 const cache = { models: [{ slug: "example-large" }, { slug: "mira/example-large" }, { slug: "vendor-c/model-large" }, { slug: "vendor-d/auto" }, { slug: "vendor-c/model-large" }] }
 
-test("Codex's menu loses the cache's magpie models, but no model of Codex's own nor one Mirasim lists as its own", () => {
-  expect(codexNatives(cache, new Set(["example-large"]))).toEqual(["vendor-c/model-large", "vendor-d/auto"])
+test("Codex's menu loses all prefixed magpie models including those sharing a bare name with Mirasim, never unprefixed Codex models", () => {
+  expect(codexNatives(cache, new Set(["example-large"]))).toEqual(["mira/example-large", "vendor-c/model-large", "vendor-d/auto"])
+})
+
+test("codexCatalogPath resolves model_catalog_json from top-level config.toml and sync merges it with models_cache.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mirasim-bridge-cfg-"))
+  temporaryHomes.push(dir)
+  const codexDir = join(dir, ".codex")
+  mkdirSync(codexDir, { recursive: true })
+  expect(codexCatalogPath('model = "x"\nmodel_catalog_json = "~/foo.json"\n[features]\nskills = true\n', codexDir, dir)).toBe(join(dir, "foo.json"))
+  expect(codexCatalogPath('[section]\nmodel_catalog_json = "/nope.json"\n', codexDir, dir)).toBeNull()
+
+  const { paths } = home()
+  const magpieCatalog = join(codexDir, "magpie-desktop-models.json")
+  writeFileSync(magpieCatalog, JSON.stringify({ models: [{ slug: "vendor-a/gpt-6.2-sol" }, { slug: "gpt-6.2-sol" }] }))
+  paths.codexConfig = join(codexDir, "config.toml")
+  writeFileSync(paths.codexConfig, `model_catalog_json = ${JSON.stringify(magpieCatalog)}\n`)
+  const s = JSON.parse(readFileSync(paths.setting, "utf8"))
+  s.modelRosterCache = { models: { "gpt-6.2-sol": {} } }
+  writeFileSync(paths.setting, JSON.stringify(s, null, 2) + "\n")
+  const b = new MirasimBridge({ paths, fetchImpl: fakeFetch(), dir })
+  await b.sync()
+  const next = JSON.parse(readFileSync(paths.setting, "utf8"))
+  expect(next.modelEnablement.codex.off).toContain("vendor-a/gpt-6.2-sol")
+  expect(next.modelEnablement.codex.off).not.toContain("gpt-6.2-sol")
 })
 
 test("turning them off keeps the user's own choices, and a model the user had off stays theirs; nothing to hide puts them back", () => {
@@ -362,4 +385,113 @@ test("a running bridge does not reclaim an owner lease another process holds", a
   await first.tick()
   expect(second.owns()).toBe(true)
   expect(first.owns()).toBe(false)
+})
+
+const SAMPLE_PPE_889 =
+  'function ppe(b5,d10,f10=Ior()){let g10=b5["filter"](p10=>{let q8=Li(p10["id"]);return!wHt["test"](q8)&&!tDc["test"](q8)});if(!g10["length"])return DAi(d10,f10);let h10=new Map;for(let p10 of g10){let q8=Li(p10["id"]);h10["has"](q8)||h10["set"](q8,p10)}let j8=!f10&&!d10&&!net(),k3=j8?FAi():null,m10=!!f10&&!d10;return[...f10&&!m10?DAi(d10,f10):_O()["flatMap"](u10=>h10["get"](u10)??(m10?[]:j8?nDc(u10,k3):LAi(u10,d10))),...g10["filter"](u10=>{let v3=Li(u10["id"]);return!DPe(v3)&&h10["get"](v3)===u10})]}'
+
+const SAMPLE_PPE_883 =
+  'function foo(b3,d3,f3=Bar()){let g3=b3["filter"](p3=>{let q3=ki(p3["id"]);return!w3["test"](q3)&&!t3["test"](q3)});if(!g3["length"])return qai(d3,f3);let h3=new Map;for(let p3 of g3){let q3=ki(p3["id"]);h3["has"](q3)||h3["set"](q3,p3)}let j3=!f3&&!d3&&!KJe(),k2=j3?Hai():null,m3=!!f3&&!d3;return[...f3&&!m3?qai(d3,f3):bM()["flatMap"](u3=>h3["get"](u3)??(m3?[]:j3?JAc(u3,k2):jai(u3,d3))),...g3["filter"](u3=>{let v3=ki(u3["id"]);return!DP3(v3)&&h3["get"](v3)===u3})]}'
+
+test("patchCodexBareSlot patches structurally across minified builds, roundtrips byte-for-byte, and refuses ambiguous matches", () => {
+  for (const sample of [SAMPLE_PPE_889, SAMPLE_PPE_883]) {
+    const patched = patchCodexBareSlot(sample)
+    expect(patched).not.toBeNull()
+    expect(patched).not.toBe(sample)
+    expect(patchCodexBareSlot(patched)).toBeNull()
+    expect(unpatchCodexBareSlot(patched)).toBe(sample)
+    expect(unpatchCodexBareSlot(sample)).toBeNull()
+  }
+  expect(patchCodexBareSlot("unrelated code")).toBeNull()
+  expect(patchCodexBareSlot(`${SAMPLE_PPE_889};${SAMPLE_PPE_883}`)).toBeNull()
+})
+
+test("patched Codex catalog builder keeps Mirasim bare slots unhijacked by prefixed Magpie slugs while preserving bare & custom-provider behavior", () => {
+  const patched = patchCodexBareSlot(SAMPLE_PPE_889)
+  const buildPpe = new Function(
+    "Ior", "Li", "wHt", "tDc", "DAi", "net", "FAi", "_O", "nDc", "LAi", "DPe",
+    `${patched}; return ppe;`
+  )
+  const roster = ["gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]
+  const Li = id => id.replace(/^[^/]+\//, "")
+  const LAi = (id, d) => (d?.some(x => Li(x.id) === id) ? [{ id, source: "relay" }] : [])
+  const nDc = (id, k) => [k?.find(x => x.id === id) ?? { id, source: "fallback" }]
+  const ppe = buildPpe(
+    () => null,
+    Li,
+    /^gpt-5\.(?:4|5)$/,
+    /embed/i,
+    d => roster.flatMap(id => LAi(id, d)),
+    () => false,
+    () => roster.map(id => ({ id, source: "roster" })),
+    () => roster,
+    nDc,
+    LAi,
+    id => roster.includes(id),
+  )
+
+  const relayServed = roster.map(id => ({ id }))
+  // Prefixed Magpie slugs must NOT hijack Mirasim's bare slots
+  const magpieCatalog = [
+    { id: "vendor-a/gpt-6.2-astra", source: "magpie" },
+    { id: "vendor-b/gpt-6.1-terra", source: "magpie" },
+    { id: "group/opus", source: "magpie" },
+  ]
+  const relayResult = ppe(magpieCatalog, relayServed, null)
+  expect(relayResult.map(x => x.id)).toEqual(["gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "group/opus"])
+  expect(relayResult.slice(0, 3).every(x => x.source === "relay")).toBe(true)
+
+  // Bare local model still wins over fallback even when prefixed model precedes it
+  const mixedCatalog = [
+    { id: "vendor-b/gpt-6.1-terra", source: "magpie" },
+    { id: "gpt-6.1-terra", source: "local-bare" },
+    { id: "gpt-6-luna", source: "local-bare" },
+  ]
+  const mixedResult = ppe(mixedCatalog, relayServed, null)
+  expect(mixedResult).toEqual([
+    { id: "gpt-6.2-astra", source: "relay" },
+    { id: "gpt-6.1-terra", source: "local-bare" },
+    { id: "gpt-6-luna", source: "local-bare" },
+  ])
+
+  // Custom remote provider without relay (m10 === true) still keeps prefixed slugs
+  const customOnly = ppe(magpieCatalog, null, "https://custom.example/v1")
+  expect(customOnly.map(x => x.id)).toEqual(["vendor-a/gpt-6.2-astra", "vendor-b/gpt-6.1-terra", "group/opus"])
+})
+
+test("MirasimBridge patches Mirasim server bundles and staged payloads, re-patches after updates, and restores exact bytes on exit", async () => {
+  const { dir, paths } = home()
+  const bundleServer = join(dir, "Mira.app", "Contents", "Resources", "server-main.cjs")
+  const payloadServer = join(dir, "mirasim-app", "0.0.890", "server-main.cjs")
+  mkdirSync(join(dir, "Mira.app", "Contents", "Resources"), { recursive: true })
+  mkdirSync(join(dir, "mirasim-app", "0.0.890"), { recursive: true })
+  writeFileSync(bundleServer, `/*head*/${SAMPLE_PPE_889}/*tail*/`); chmodSync(bundleServer, 0o644)
+  writeFileSync(payloadServer, `/*head*/${SAMPLE_PPE_883}/*tail*/`); chmodSync(payloadServer, 0o644)
+  paths.mirasimServers = [bundleServer]
+  paths.mirasimAppDir = join(dir, "mirasim-app")
+
+  expect(mirasimServerPaths(paths).sort()).toEqual([bundleServer, payloadServer].sort())
+
+  const logs = []
+  const b = new MirasimBridge({ paths, fetchImpl: fakeFetch(), dir, log: m => logs.push(m) })
+  expect(await b.sync()).toContain("codex bare-slot")
+  expect(patchCodexBareSlot(readFileSync(bundleServer, "utf8"))).toBeNull()
+  expect(patchCodexBareSlot(readFileSync(payloadServer, "utf8"))).toBeNull()
+  expect(statSync(bundleServer).mode & 0o777).toBe(0o644)
+  expect(logs.some(m => m.includes("patched Codex bare-slot"))).toBe(true)
+
+  // Second sync is a cached no-op
+  expect(await b.sync()).toEqual([])
+
+  // Simulate Mira auto-update overwriting server-main.cjs with fresh unpatched bundle
+  writeFileSync(bundleServer, `/*updated*/${SAMPLE_PPE_889}/*tail*/`)
+  expect(await b.sync()).toEqual(["codex bare-slot"])
+  expect(patchCodexBareSlot(readFileSync(bundleServer, "utf8"))).toBeNull()
+
+  // Turning off the plugin restores both files byte-for-byte
+  writeFileSync(paths.magpiePlugins, JSON.stringify({ plugins: [{ spec: dir, off: true }] }))
+  await b.tick()
+  b.exit()
+  expect(readFileSync(bundleServer, "utf8")).toBe(`/*updated*/${SAMPLE_PPE_889}/*tail*/`)
+  expect(readFileSync(payloadServer, "utf8")).toBe(`/*head*/${SAMPLE_PPE_883}/*tail*/`)
 })

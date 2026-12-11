@@ -21,7 +21,7 @@
 //
 // Each round reads the files and the gateway afresh and writes only what
 // differs, so it may stop and start again anywhere.
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -39,11 +39,27 @@ export const KEY = "magpie"
 // Profile ids begin "magp" in hex.
 const OURS = "6d616770-"
 
+function defaultMirasimServers(homeDir) {
+  if (process.platform === "darwin") {
+    return [
+      "/Applications/Mira.app/Contents/Resources/server-main.cjs",
+      join(homeDir, "Applications", "Mira.app", "Contents", "Resources", "server-main.cjs"),
+    ]
+  }
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    return [join(process.env.LOCALAPPDATA, "Programs", "Mira", "resources", "server-main.cjs")]
+  }
+  return []
+}
+
 const home = homedir()
 const magpieDir = join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "magpie")
 export const PATHS = {
   setting: join(home, ".mirasim", "setting.json"),
+  codexConfig: join(home, ".codex", "config.toml"),
   codexCache: join(home, ".codex", "models_cache.json"),
+  mirasimAppDir: join(home, ".mirasim", "app"),
+  mirasimServers: defaultMirasimServers(home),
   // the DSH profile Mirasim's DSH sessions read (linked into each one's home)
   dshPatch: join(home, ".dsh", "profiles", "web", "cordis.patch.yml"),
   // the model selections Mirasim knows it put DSH on
@@ -215,19 +231,33 @@ export function withModels(settings, prov, want) {
   return { ...settings, models: { ...models, providers, profiles } }
 }
 
-// Mirasim's Codex menu lists, besides its own models, those in Codex's own
-// model cache (~/.codex, shared with Codex outside Mirasim), where magpie's
-// wiring of Codex puts its catalog. They duplicate the profiles, and on
-// Mirasim's own route are sent to Mirasim's relay, which refuses them. These
-// are the ones to keep out of that menu: the cache's models named
-// provider/model (Codex's own never are), save those Mirasim lists under an id
-// of its own (mira/gpt-6-astra as gpt-6-astra).
-export function codexNatives(cache, own) {
+// Mirasim's Codex menu reads `model_catalog_json` in ~/.codex/config.toml (if
+// set) or ~/.codex/models_cache.json, where magpie's wiring of Codex puts its
+// catalog. Those `provider/model` rows duplicate the `profile:...` entries, and
+// on Mirasim's relay route they fail with 404 or shadow Mirasim's own bare IDs.
+// Codex's own official slugs never contain "/", so keep every prefixed entry out
+// of Mirasim's native Codex menu regardless of whether Mirasim lists the bare ID.
+export function codexCatalogPath(configText, codexDir, homeDir = home) {
+  if (typeof configText !== "string" || !configText) return null
+  const top = configText.split(/^\s*\[/m)[0] ?? ""
+  const match = /^\s*model_catalog_json\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/m.exec(top)
+  if (!match) return null
+  let raw
+  try {
+    raw = (match[2] ?? JSON.parse(`"${match[1]}"`)).trim()
+  } catch {
+    return null
+  }
+  if (!raw) return null
+  if (/^~(?=$|[\\/])/.test(raw)) return join(homeDir, raw.slice(1))
+  return raw.startsWith("/") || /^[A-Za-z]:/.test(raw) ? raw : resolve(codexDir, raw)
+}
+
+export function codexNatives(cache, _own) {
   const out = []
   for (const m of cache?.models || []) {
     const id = m.slug || m.id
     if (!id || !id.includes("/")) continue
-    if (own.has(id.slice(id.indexOf("/") + 1))) continue
     if (!out.includes(id)) out.push(id)
   }
   return out
@@ -244,6 +274,79 @@ export function withCodexOff(settings, hide, was) {
   const next = [...users, ...mine]
   if (JSON.stringify(next) === JSON.stringify(off)) return { settings: null, mine }
   return { settings: { ...settings, modelEnablement: { ...en, codex: { ...(en.codex || {}), off: next } } }, mine }
+}
+
+// Mirasim's Codex catalog builder indexes `model_catalog_json` / `models_cache.json`
+// by prefix-stripped slug (`Li(id)`), then fills Mirasim's own bare Codex roster
+// slots from that map before falling back to Mirasim's relay roster. When Magpie
+// writes `provider/model` entries (e.g. `vendor/gpt-6.1-terra`) into Codex's
+// `model_catalog_json`, those prefixed slugs hijack Mirasim's bare slots and are
+// then hidden by `modelEnablement.codex.off` (or 404 on Mirasim's relay).
+//
+// Match the minified bundle structurally (identifier-agnostic, exact single match)
+// and rewrite without introducing new local names, so the transformation is an
+// exact byte-for-byte inverse when restored.
+const JS_ID = "[A-Za-z_$][A-Za-z0-9_$]*"
+const CODEX_SLOT_UNPATCHED_RE = new RegExp(
+  `for\\(let (${JS_ID}) of (${JS_ID})\\)\\{let (${JS_ID})=(${JS_ID})\\(\\1\\["id"\\]\\);(${JS_ID})\\["has"\\]\\(\\3\\)\\|\\|\\5\\["set"\\]\\(\\3,\\1\\)\\}` +
+  `let (${JS_ID})=!(${JS_ID})&&!(${JS_ID})&&!(${JS_ID})\\(\\),(${JS_ID})=\\6\\?(${JS_ID})\\(\\):null,(${JS_ID})=!!\\7&&!\\8;` +
+  `return\\[\\.\\.\\.\\7&&!\\12\\?(${JS_ID})\\(\\8,\\7\\):(${JS_ID})\\(\\)\\["flatMap"\\]\\((${JS_ID})=>\\5\\["get"\\]\\(\\15\\)\\?\\?\\(\\12\\?\\[\\]:\\6\\?(${JS_ID})\\(\\15,\\10\\):(${JS_ID})\\(\\15,\\8\\)\\)\\)`,
+  "g"
+)
+const CODEX_SLOT_PATCHED_RE = new RegExp(
+  `for\\(let (${JS_ID}) of (${JS_ID})\\)\\{let (${JS_ID})=(${JS_ID})\\(\\1\\["id"\\]\\);\\(!(${JS_ID})\\["has"\\]\\(\\3\\)\\|\\|\\1\\["id"\\]===\\3&&\\5\\["get"\\]\\(\\3\\)\\["id"\\]!==\\3\\)&&\\5\\["set"\\]\\(\\3,\\1\\)\\}` +
+  `let (${JS_ID})=!(${JS_ID})&&!(${JS_ID})&&!(${JS_ID})\\(\\),(${JS_ID})=\\6\\?(${JS_ID})\\(\\):null,(${JS_ID})=!!\\7&&!\\8;` +
+  `return\\[\\.\\.\\.\\7&&!\\12\\?(${JS_ID})\\(\\8,\\7\\):(${JS_ID})\\(\\)\\["flatMap"\\]\\((${JS_ID})=>\\(\\5\\["get"\\]\\(\\15\\)&&\\(\\12\\|\\|\\5\\["get"\\]\\(\\15\\)\\["id"\\]===\\15\\)\\?\\5\\["get"\\]\\(\\15\\):null\\)\\?\\?\\(\\12\\?\\[\\]:\\6\\?(${JS_ID})\\(\\15,\\10\\):(${JS_ID})\\(\\15,\\8\\)\\)\\)`,
+  "g"
+)
+
+export function patchCodexBareSlot(source) {
+  if (typeof source !== "string") return null
+  const matches = [...source.matchAll(CODEX_SLOT_UNPATCHED_RE)]
+  if (matches.length !== 1) return null
+  const m = matches[0]
+  const [, P, G, Q, L, H, J, F, D, N, K, A, M, R, O, U, C, B] = m
+  const replacement =
+    `for(let ${P} of ${G}){let ${Q}=${L}(${P}["id"]);(!${H}["has"](${Q})||${P}["id"]===${Q}&&${H}["get"](${Q})["id"]!==${Q})&&${H}["set"](${Q},${P})}` +
+    `let ${J}=!${F}&&!${D}&&!${N}(),${K}=${J}?${A}():null,${M}=!!${F}&&!${D};` +
+    `return[...${F}&&!${M}?${R}(${D},${F}):${O}()["flatMap"](${U}=>(${H}["get"](${U})&&(${M}||${H}["get"](${U})["id"]===${U})?${H}["get"](${U}):null)??(${M}?[]:${J}?${C}(${U},${K}):${B}(${U},${D})))`
+  return source.slice(0, m.index) + replacement + source.slice(m.index + m[0].length)
+}
+
+export function unpatchCodexBareSlot(source) {
+  if (typeof source !== "string") return null
+  const matches = [...source.matchAll(CODEX_SLOT_PATCHED_RE)]
+  if (matches.length !== 1) return null
+  const m = matches[0]
+  const [, P, G, Q, L, H, J, F, D, N, K, A, M, R, O, U, C, B] = m
+  const replacement =
+    `for(let ${P} of ${G}){let ${Q}=${L}(${P}["id"]);${H}["has"](${Q})||${H}["set"](${Q},${P})}` +
+    `let ${J}=!${F}&&!${D}&&!${N}(),${K}=${J}?${A}():null,${M}=!!${F}&&!${D};` +
+    `return[...${F}&&!${M}?${R}(${D},${F}):${O}()["flatMap"](${U}=>${H}["get"](${U})??(${M}?[]:${J}?${C}(${U},${K}):${B}(${U},${D})))`
+  return source.slice(0, m.index) + replacement + source.slice(m.index + m[0].length)
+}
+
+export function mirasimServerPaths(paths) {
+  const candidates = []
+  if (Array.isArray(paths?.mirasimServers)) candidates.push(...paths.mirasimServers)
+  if (paths?.mirasimAppDir) {
+    try {
+      for (const entry of readdirSync(paths.mirasimAppDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) candidates.push(join(paths.mirasimAppDir, entry.name, "server-main.cjs"))
+      }
+    } catch {}
+  }
+  const seen = new Set()
+  const out = []
+  for (const file of candidates) {
+    if (!file || !existsSync(file)) continue
+    let key
+    try { key = realpathSync(file) } catch { key = resolve(file) }
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(file)
+  }
+  return out
 }
 
 // The model DSH starts on, from the last agent-default-model of a cordis
@@ -331,19 +434,32 @@ function readJSON(path) {
 
 // Written whole through a temp file and a rename, as Mirasim writes it, the
 // file's mode kept (setting.json holds Mirasim's sign-in: 0600).
-function writeJSON(path, value) {
-  let mode = 0o600
+function writeText(path, text, defaultMode = 0o600) {
+  let mode = defaultMode
   try {
     mode = statSync(path).mode & 0o777
   } catch {}
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.${process.pid}.magpie.tmp`
   try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode })
+    writeFileSync(tmp, text, { mode })
     chmodSync(tmp, mode)
     renameSync(tmp, path)
   } finally {
     rmSync(tmp, { force: true })
+  }
+}
+
+function writeJSON(path, value) {
+  writeText(path, JSON.stringify(value, null, 2) + "\n", 0o600)
+}
+
+function fileStamp(path) {
+  try {
+    const s = statSync(path)
+    return `${s.ino}:${s.size}:${s.mtimeMs}`
+  } catch {
+    return null
   }
 }
 
@@ -379,6 +495,7 @@ export class MirasimBridge {
     this.resourceClient = resourceClient || (paths.mirasimRun ? new MirasimAtomClient(paths.mirasimRun) : null)
     this.resourceKey = null
     this.resourceRetryAt = 0
+    this.serverSeen = new Map()
   }
 
   state() {
@@ -421,7 +538,20 @@ export class MirasimBridge {
       const cats = await catalogs(gw.url, this.fetchImpl)
       if (update(this.paths.setting, s => withModels(s, provider(gw), profilesFor(cats)))) changed.push("models")
       const own = new Set(Object.keys(readJSON(this.paths.setting)?.modelRosterCache?.models || {}))
-      const hide = codexNatives(readJSON(this.paths.codexCache), own)
+      const catalogFiles = []
+      if (this.paths.codexConfig && existsSync(this.paths.codexConfig)) {
+        const customCatalog = codexCatalogPath(readFileSync(this.paths.codexConfig, "utf8"), dirname(this.paths.codexConfig), home)
+        if (customCatalog) catalogFiles.push(customCatalog)
+      }
+      if (this.paths.codexCache) catalogFiles.push(this.paths.codexCache)
+      const mergedModels = []
+      for (const file of catalogFiles) {
+        try {
+          const data = readJSON(file)
+          if (Array.isArray(data?.models)) mergedModels.push(...data.models)
+        } catch {}
+      }
+      const hide = codexNatives({ models: mergedModels }, own)
       let mine = state.codexOff || []
       if (update(this.paths.setting, s => {
         const r = withCodexOff(s, hide, state.codexOff || [])
@@ -431,6 +561,36 @@ export class MirasimBridge {
       state.codexOff = mine
     } catch (e) {
       failed.push(`models: ${e.message}`)
+    }
+    try {
+      const servers = mirasimServerPaths(this.paths)
+      const tracked = Array.isArray(state.patchedServers) ? state.patchedServers.filter(p => existsSync(p)) : []
+      let patchedAny = false
+      for (const file of servers) {
+        const stamp = fileStamp(file)
+        if (!stamp || this.serverSeen.get(file) === stamp) continue
+        try {
+          const src = readFileSync(file, "utf8")
+          const next = patchCodexBareSlot(src)
+          if (next !== null) {
+            writeText(file, next, 0o644)
+            this.serverSeen.set(file, fileStamp(file))
+            if (!tracked.includes(file)) tracked.push(file)
+            patchedAny = true
+            this.log(`mirasim: patched Codex bare-slot matching in ${file} (restart Mira if already running)`)
+          } else {
+            this.serverSeen.set(file, stamp)
+          }
+        } catch (e) {
+          if (e?.code === "EACCES" || e?.code === "EPERM" || e?.code === "EROFS") this.serverSeen.set(file, stamp)
+          failed.push(`codex slot patch (${file}): ${e.message}`)
+        }
+      }
+      if (patchedAny) changed.push("codex bare-slot")
+      if (tracked.length) state.patchedServers = tracked
+      else delete state.patchedServers
+    } catch (e) {
+      failed.push(`codex slot patch: ${e.message}`)
     }
     try {
       let patch
@@ -482,6 +642,13 @@ export class MirasimBridge {
       update(this.paths.setting, s => withCodexOff(s, [], state.codexOff || []).settings)
     }
     if (state.dshStart) update(this.paths.dshLedger, l => withLedger(l, null, state.dshStart))
+    for (const file of state.patchedServers || []) {
+      try {
+        if (!existsSync(file)) continue
+        const orig = unpatchCodexBareSlot(readFileSync(file, "utf8"))
+        if (orig !== null) writeText(file, orig, 0o644)
+      } catch {}
+    }
     rmSync(this.paths.state, { force: true })
   }
 
